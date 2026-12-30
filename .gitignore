@@ -2,3 +2,8 @@ bin/
 obj/
 publish/
 .vs/
+/.dotnet/
+/.nuget-feed/
+/.nuget-packages/
+/.sdk-download-*/
+/publish-*/

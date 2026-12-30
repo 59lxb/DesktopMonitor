@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using System.Runtime.InteropServices;
 
 namespace DesktopMonitor;
 
@@ -20,6 +21,14 @@ static class Program
 
 sealed class MonitorWindow : Form
 {
+    enum WindowLayer { Top, Normal, Bottom }
+
+    const string SettingsKey = @"HKEY_CURRENT_USER\Software\DesktopMonitor";
+    const string LayerValue = "WindowLayer";
+    WindowLayer layer = WindowLayer.Top;
+    readonly ToolStripMenuItem top = new("顶层");
+    readonly ToolStripMenuItem normal = new("正常");
+    readonly ToolStripMenuItem bottom = new("底层");
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string StartupName = "DesktopMonitor";
     readonly string command = $"\"{Application.ExecutablePath}\"";
@@ -43,7 +52,6 @@ sealed class MonitorWindow : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
-        TopMost = true;
         DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.None;
         ResizeForDpi();
@@ -51,6 +59,13 @@ sealed class MonitorWindow : Form
         Location = new Point(area.Right - Width - 12, area.Bottom - Height - 12);
 
         menu.Items.Add("显示 / 隐藏", null, (_, _) => ToggleVisibility());
+        var layers = new ToolStripMenuItem("窗口层级");
+        layers.DropDownItems.AddRange([top, normal, bottom]);
+        top.Click += (_, _) => SetLayer(WindowLayer.Top);
+        normal.Click += (_, _) => SetLayer(WindowLayer.Normal);
+        bottom.Click += (_, _) => SetLayer(WindowLayer.Bottom);
+        menu.Items.Add(layers);
+        LoadLayer();
         menu.Items.Add(startup);
         menu.Items.Add("退出", null, (_, _) => Close());
         menu.Opening += (_, _) => UpdateStartup(false);
@@ -59,6 +74,72 @@ sealed class MonitorWindow : Form
         tray = new NotifyIcon { Text = Text, Icon = SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
         tray.DoubleClick += (_, _) => ToggleVisibility();
     }
+
+    void LoadLayer()
+    {
+        try
+        {
+            layer = Registry.GetValue(SettingsKey, LayerValue, null) switch
+            {
+                nameof(WindowLayer.Normal) => WindowLayer.Normal,
+                nameof(WindowLayer.Bottom) => WindowLayer.Bottom,
+                _ => WindowLayer.Top
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            System.Diagnostics.Trace.WriteLine(ex);
+        }
+        ApplyLayer();
+    }
+
+    void SetLayer(WindowLayer value)
+    {
+        layer = value;
+        ApplyLayer();
+        try
+        {
+            Registry.SetValue(SettingsKey, LayerValue, layer.ToString());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            MessageBox.Show($"无法保存窗口层级：{ex.Message}", "窗口层级");
+        }
+    }
+
+    void ApplyLayer()
+    {
+        top.Checked = layer == WindowLayer.Top;
+        normal.Checked = layer == WindowLayer.Normal;
+        bottom.Checked = layer == WindowLayer.Bottom;
+        TopMost = top.Checked;
+        if (Visible && !TopMost) PositionWindow();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible && layer == WindowLayer.Bottom) PositionWindow();
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        // Windows 激活窗口时会将其前移，底层模式下需重新置底。
+        if (layer == WindowLayer.Bottom) PositionWindow();
+    }
+
+    void PositionWindow()
+    {
+        // HWND_TOP 将窗口移到普通窗口前方，HWND_BOTTOM 将窗口移到最底部。
+        const int hwndTop = 0, hwndBottom = 1;
+        const uint noSize = 0x0001, noMove = 0x0002, noActivate = 0x0010;
+        SetWindowPos(Handle, layer == WindowLayer.Bottom ? hwndBottom : hwndTop,
+            0, 0, 0, 0, noSize | noMove | noActivate);
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
 
     void ToggleVisibility()
     {
