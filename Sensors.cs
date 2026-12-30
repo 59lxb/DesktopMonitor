@@ -4,9 +4,9 @@ using System.Net.NetworkInformation;
 
 namespace DesktopMonitor;
 
-sealed record Reading(string Cpu = "--°C", string Memory = "--%", string Gpu = "--°C",
+sealed record Reading(string Cpu = "--°C", float? Memory = null, string Gpu = "--°C",
     string Disk = "--", string Upload = "--", string Download = "--",
-    string CpuLoad = "--%", string GpuLoad = "--%");
+    float? CpuLoad = null, float? GpuLoad = null);
 
 static class Sensors
 {
@@ -91,11 +91,9 @@ static class Sensors
         }
 
         var (upload, download) = network.Read();
-        return new Reading(Temperature(cpu), Percent(memory), Temperature(gpu),
-            Speed(disk.Read()), Speed(upload), Speed(download), Percent(cpuLoad), Percent(gpuLoad));
+        return new Reading(Temperature(cpu), memory, Temperature(gpu),
+            Speed(disk.Read()), Speed(upload), Speed(download), cpuLoad, gpuLoad);
     }
-
-    static string Percent(float? value) => value is null ? "--%" : $"{value:0}%";
 
     static string Temperature(float? value) => value is null ? "--°C" : $"{value:0}°C";
 

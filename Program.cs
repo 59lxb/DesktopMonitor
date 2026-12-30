@@ -22,18 +22,19 @@ static class Program
 sealed class MonitorWindow : Form
 {
     enum WindowLayer { Top, Normal, Bottom }
-    enum Metric { Cpu, CpuLoad, Memory, Gpu, GpuLoad, Disk, Fps, Network }
+    enum Metric { Cpu, CpuLoad, Memory, Gpu, GpuLoad, Disk, Fps, Upload, Download }
 
     static readonly Dictionary<Metric, (string Name, int Width)> metrics = new()
     {
-        [Metric.Cpu] = ("CPU 温度", 40),
-        [Metric.CpuLoad] = ("CPU 使用率", 44),
+        [Metric.Cpu] = ("处理器温度", 48),
+        [Metric.CpuLoad] = ("处理器使用率", 48),
         [Metric.Memory] = ("内存占用", 40),
         [Metric.Gpu] = ("显卡温度", 40),
         [Metric.GpuLoad] = ("显卡使用率", 44),
         [Metric.Disk] = ("硬盘读写", 60),
-        [Metric.Fps] = ("FPS", 40),
-        [Metric.Network] = ("网络上传 / 下载", 75)
+        [Metric.Fps] = ("帧速", 40),
+        [Metric.Upload] = ("网络上传", 60),
+        [Metric.Download] = ("网络下载", 60)
     };
 
     const string SettingsKey = @"HKEY_CURRENT_USER\Software\DesktopMonitor";
@@ -178,6 +179,13 @@ sealed class MonitorWindow : Form
                 var selected = new List<Metric>();
                 foreach (string name in saved.Split(',', StringSplitOptions.RemoveEmptyEntries))
                 {
+                    // 旧布局将上传和下载合并为 Network，按原位置展开。
+                    if (name == "Network")
+                    {
+                        if (!selected.Contains(Metric.Upload)) selected.Add(Metric.Upload);
+                        if (!selected.Contains(Metric.Download)) selected.Add(Metric.Download);
+                        continue;
+                    }
                     if (Enum.TryParse(name, out Metric metric) && metrics.ContainsKey(metric) && !selected.Contains(metric))
                         selected.Add(metric);
                 }
@@ -554,14 +562,23 @@ sealed class MonitorWindow : Form
         if (blocks.Count == 0) return;
         g.ScaleTransform(Width / (float)layoutSize.Width, Height / (float)layoutSize.Height);
         using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        void Block(Rectangle bounds, int color, string title, string value)
+        void Block(Rectangle bounds, int color, string title, string value, float? percent = null)
         {
             using var brush = new SolidBrush(Color.FromArgb(color | unchecked((int)0xff000000)));
             g.FillRectangle(brush, bounds);
+            if (percent is float level)
+            {
+                // 从顶部压暗未填充区域，底部保留原色。按实际区块高度计算，适配竖排布局。
+                float emptyHeight = bounds.Height * (100 - level) / 100;
+                using var shade = new SolidBrush(Color.FromArgb(135, Color.Black));
+                g.FillRectangle(shade, bounds.X, bounds.Y, bounds.Width, emptyHeight);
+            }
             int y = bounds.Y + (bounds.Height - BlockHeight) / 2;
             g.DrawString(title, font, Brushes.White, new RectangleF(bounds.X, y + 2, bounds.Width, 18), format);
             g.DrawString(value, font, Brushes.White, new RectangleF(bounds.X, y + 19, bounds.Width, 18), format);
         }
+
+        string Percent(float? value) => value is null ? "--%" : $"{value:0}%";
 
         Metric? previous = null;
         foreach (var metric in order)
@@ -570,33 +587,17 @@ sealed class MonitorWindow : Form
             if (vertical ? bounds.Y == 0 : bounds.X == 0) previous = null;
             switch (metric)
             {
-                case Metric.Cpu: Block(bounds, 0x269fbe, "CPU", reading.Cpu); break;
-                case Metric.CpuLoad: Block(bounds, 0x207e99, previous == Metric.Cpu ? "占用" : "CPU", reading.CpuLoad); break;
-                case Metric.Memory: Block(bounds, 0x8bc34a, "内存", cleanupStatus ?? reading.Memory); break;
+                case Metric.Cpu: Block(bounds, 0x269fbe, "处理器", reading.Cpu); break;
+                case Metric.CpuLoad: Block(bounds, 0x207e99, previous == Metric.Cpu ? "占用" : "处理器", Percent(reading.CpuLoad), reading.CpuLoad); break;
+                case Metric.Memory: Block(bounds, 0x8bc34a, "内存", cleanupStatus ?? Percent(reading.Memory), reading.Memory); break;
                 case Metric.Gpu: Block(bounds, 0xff901a, "显卡", reading.Gpu); break;
-                case Metric.GpuLoad: Block(bounds, 0xd66d0c, previous == Metric.Gpu ? "占用" : "显卡", reading.GpuLoad); break;
+                case Metric.GpuLoad: Block(bounds, 0xd66d0c, previous == Metric.Gpu ? "占用" : "显卡", Percent(reading.GpuLoad), reading.GpuLoad); break;
                 case Metric.Disk: Block(bounds, 0x42b8e4, "硬盘", reading.Disk); break;
-                case Metric.Fps: Block(bounds, 0x317eaf, "FPS", fps); break;
-                case Metric.Network: DrawNetwork(g, bounds); break;
+                case Metric.Fps: Block(bounds, 0x317eaf, "帧速", fps); break;
+                case Metric.Upload: Block(bounds, 0x159b90, "上传", reading.Upload); break;
+                case Metric.Download: Block(bounds, 0x09796f, "下载", reading.Download); break;
             }
             previous = metric;
-        }
-    }
-
-    void DrawNetwork(Graphics g, Rectangle bounds)
-    {
-        using var yellow = new SolidBrush(Color.FromArgb(255, 202, 0));
-        using var format = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-        g.FillRectangle(yellow, bounds);
-        int x = bounds.X;
-        int top = bounds.Y + (bounds.Height - BlockHeight) / 2;
-        foreach (int y in new[] { top + 11, top + 28 })
-        {
-            bool up = y == top + 11;
-            int direction = up ? 1 : -1;
-            g.FillPolygon(Brushes.White, [new Point(x + 7, y - 5 * direction), new(x + 2, y),
-                new(x + 5, y), new(x + 5, y + 5 * direction), new(x + 9, y + 5 * direction), new(x + 9, y), new(x + 12, y)]);
-            g.DrawString(up ? reading.Upload : reading.Download, font, Brushes.White, new RectangleF(x + 13, y - 9, bounds.Width - 18, 18), format);
         }
     }
 }
