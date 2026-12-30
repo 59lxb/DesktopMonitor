@@ -45,12 +45,17 @@ sealed class MonitorWindow : Form
     bool dragging;
     bool waitForEdgeLeave;
     string? cleanupStatus;
-    const int MemoryLeft = 40;
+    readonly ForegroundFps frameCounter = new();
+    readonly System.Windows.Forms.Timer fpsTimer = new() { Interval = 250 };
+    string fps = "--";
+    const int MonitorWidth = 383;
+    const int MemoryLeft = 84;
     const int MemoryWidth = 40;
 
     public MonitorWindow()
     {
         Text = "桌面监控";
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
@@ -81,7 +86,7 @@ sealed class MonitorWindow : Form
         menu.Opening += (_, _) => UpdateStartup(false);
         startup.Click += (_, _) => UpdateStartup(true);
         ContextMenuStrip = menu;
-        tray = new NotifyIcon { Text = Text, Icon = SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
+        tray = new NotifyIcon { Text = Text, Icon = Icon, ContextMenuStrip = menu, Visible = true };
         tray.DoubleClick += (_, _) => ToggleVisibility();
     }
 
@@ -194,6 +199,15 @@ sealed class MonitorWindow : Form
     {
         base.OnShown(e);
         var token = stop.Token;
+        _ = Task.Run(() => frameCounter.Run(token));
+        fpsTimer.Tick += (_, _) =>
+        {
+            var value = frameCounter.Read();
+            if (value == fps) return;
+            fps = value;
+            Invalidate();
+        };
+        fpsTimer.Start();
         // 驱动初始化及采样在后台进行，避免阻塞拖动和托盘菜单。
         var progress = new Progress<Reading>(value =>
         {
@@ -205,6 +219,7 @@ sealed class MonitorWindow : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        fpsTimer.Dispose();
         stop.Cancel();
         // 正常退出时给采集线程留出关闭传感器的时间，驱动卡住时也能退出。
         if (sampling?.Wait(1500) != false) stop.Dispose();
@@ -215,7 +230,7 @@ sealed class MonitorWindow : Form
         base.OnFormClosed(e);
     }
 
-    void ResizeForDpi() => ClientSize = new Size(LogicalToDeviceUnits(250), LogicalToDeviceUnits(39));
+    void ResizeForDpi() => ClientSize = new Size(LogicalToDeviceUnits(MonitorWidth), LogicalToDeviceUnits(39));
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
@@ -336,8 +351,8 @@ sealed class MonitorWindow : Form
 
     bool InMemoryBlock(Point point)
     {
-        // 绘制使用 250 像素的逻辑宽度，点击位置按实际 DPI 换算。
-        float x = point.X * 250f / ClientSize.Width;
+        // 点击位置按绘制时的逻辑宽度换算。
+        float x = point.X * (float)MonitorWidth / ClientSize.Width;
         return ClientRectangle.Contains(point) && x >= MemoryLeft && x < MemoryLeft + MemoryWidth;
     }
 
@@ -370,7 +385,7 @@ sealed class MonitorWindow : Form
             g.Clear(Color.FromArgb(0x26, 0x9f, 0xbe));
             return;
         }
-        g.ScaleTransform(Width / 250f, Height / 39f);
+        g.ScaleTransform(Width / (float)MonitorWidth, Height / 39f);
         using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         void Block(int x, int width, int color, string title, string value)
         {
@@ -381,19 +396,23 @@ sealed class MonitorWindow : Form
         }
 
         Block(0, 40, 0x269fbe, "CPU", reading.Cpu);
+        Block(40, 44, 0x207e99, "占用", reading.CpuLoad);
         Block(MemoryLeft, MemoryWidth, 0x8bc34a, "内存", cleanupStatus ?? reading.Memory);
-        Block(80, 40, 0xff901a, "显卡", reading.Gpu);
-        Block(120, 55, 0x42b8e4, "硬盘", reading.Disk);
+        Block(124, 40, 0xff901a, "显卡", reading.Gpu);
+        Block(164, 44, 0xd66d0c, "占用", reading.GpuLoad);
+        Block(208, 60, 0x42b8e4, "硬盘", reading.Disk);
+        Block(268, 40, 0x317eaf, "FPS", fps);
         using var yellow = new SolidBrush(Color.FromArgb(255, 202, 0));
-        g.FillRectangle(yellow, 175, 0, 75, 39);
+        g.TranslateTransform(308, 0);
+        g.FillRectangle(yellow, 0, 0, 75, 39);
         foreach (int y in new[] { 11, 28 })
         {
             bool up = y == 11;
             int direction = up ? 1 : -1;
-            g.FillPolygon(Brushes.White, [new Point(182, y - 5 * direction), new(177, y),
-                new(180, y), new(180, y + 5 * direction), new(184, y + 5 * direction), new(184, y), new(187, y)]);
+            g.FillPolygon(Brushes.White, [new Point(7, y - 5 * direction), new(2, y),
+                new(5, y), new(5, y + 5 * direction), new(9, y + 5 * direction), new(9, y), new(12, y)]);
             format.Alignment = StringAlignment.Far;
-            g.DrawString(up ? reading.Upload : reading.Download, font, Brushes.White, new RectangleF(188, y - 9, 57, 18), format);
+            g.DrawString(up ? reading.Upload : reading.Download, font, Brushes.White, new RectangleF(13, y - 9, 57, 18), format);
         }
     }
 }

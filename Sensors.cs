@@ -5,7 +5,8 @@ using System.Net.NetworkInformation;
 namespace DesktopMonitor;
 
 sealed record Reading(string Cpu = "--°C", string Memory = "--%", string Gpu = "--°C",
-    string Disk = "--", string Upload = "--", string Download = "--");
+    string Disk = "--", string Upload = "--", string Download = "--",
+    string CpuLoad = "--%", string GpuLoad = "--%");
 
 static class Sensors
 {
@@ -52,6 +53,7 @@ static class Sensors
     static Reading Sample(Computer computer, DiskCounter disk, NetworkTraffic network)
     {
         float? cpu = null, gpu = null, memory = null;
+        float? cpuLoad = null, gpuLoad = null;
         foreach (var hardware in computer.Hardware)
         {
             try
@@ -65,6 +67,7 @@ static class Sensors
                 continue;
             }
 
+            bool isGpu = hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel;
             foreach (var sensor in hardware.Sensors)
             {
                 if (sensor.Value is not float value || !float.IsFinite(value)) continue;
@@ -73,20 +76,26 @@ static class Sensors
                     if (hardware.HardwareType == HardwareType.Cpu &&
                         sensor.Name is "CPU Package" or "Core (Tctl/Tdie)" or "Core (Tdie)" or "Core Max")
                         cpu = Math.Max(cpu ?? value, value);
-                    if (hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel &&
-                        sensor.Name == "GPU Core")
+                    if (isGpu && sensor.Name == "GPU Core")
                         gpu = Math.Max(gpu ?? value, value);
                 }
-                if (hardware.HardwareType == HardwareType.Memory && sensor.SensorType == SensorType.Load &&
-                    sensor.Name == "Memory")
+                if (sensor.SensorType != SensorType.Load || value is < 0 or > 100) continue;
+                if (hardware.HardwareType == HardwareType.Cpu && sensor.Name == "CPU Total")
+                    cpuLoad = Math.Max(cpuLoad ?? value, value);
+                // 多显卡取最高核心负载，避免把各引擎的占用率相加。
+                if (isGpu && sensor.Name == "GPU Core")
+                    gpuLoad = Math.Max(gpuLoad ?? value, value);
+                if (hardware.HardwareType == HardwareType.Memory && sensor.Name == "Memory")
                     memory = value;
             }
         }
 
         var (upload, download) = network.Read();
-        return new Reading(Temperature(cpu), memory is null ? "--%" : $"{memory:0}%",
-            Temperature(gpu), Speed(disk.Read()), Speed(upload), Speed(download));
+        return new Reading(Temperature(cpu), Percent(memory), Temperature(gpu),
+            Speed(disk.Read()), Speed(upload), Speed(download), Percent(cpuLoad), Percent(gpuLoad));
     }
+
+    static string Percent(float? value) => value is null ? "--%" : $"{value:0}%";
 
     static string Temperature(float? value) => value is null ? "--°C" : $"{value:0}°C";
 
