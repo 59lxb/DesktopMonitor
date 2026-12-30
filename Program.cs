@@ -22,9 +22,24 @@ static class Program
 sealed class MonitorWindow : Form
 {
     enum WindowLayer { Top, Normal, Bottom }
+    enum Metric { Cpu, CpuLoad, Memory, Gpu, GpuLoad, Disk, Fps, Network }
+
+    static readonly Dictionary<Metric, (string Name, int Width)> metrics = new()
+    {
+        [Metric.Cpu] = ("CPU 温度", 40),
+        [Metric.CpuLoad] = ("CPU 使用率", 44),
+        [Metric.Memory] = ("内存占用", 40),
+        [Metric.Gpu] = ("显卡温度", 40),
+        [Metric.GpuLoad] = ("显卡使用率", 44),
+        [Metric.Disk] = ("硬盘读写", 60),
+        [Metric.Fps] = ("FPS", 40),
+        [Metric.Network] = ("网络上传 / 下载", 75)
+    };
 
     const string SettingsKey = @"HKEY_CURRENT_USER\Software\DesktopMonitor";
     const string LayerValue = "WindowLayer";
+    const string LayoutValue = "MetricOrder";
+    readonly List<Metric> order = new(metrics.Keys);
     WindowLayer layer = WindowLayer.Top;
     readonly ToolStripMenuItem top = new("顶层");
     readonly ToolStripMenuItem normal = new("正常");
@@ -48,9 +63,11 @@ sealed class MonitorWindow : Form
     readonly ForegroundFps frameCounter = new();
     readonly System.Windows.Forms.Timer fpsTimer = new() { Interval = 250 };
     string fps = "--";
-    const int MonitorWidth = 383;
-    const int MemoryLeft = 84;
-    const int MemoryWidth = 40;
+    bool vertical;
+    bool twoLines;
+    const int BlockHeight = 39;
+    readonly Dictionary<Metric, Rectangle> blocks = new();
+    Size layoutSize;
 
     public MonitorWindow()
     {
@@ -61,6 +78,7 @@ sealed class MonitorWindow : Form
         ShowInTaskbar = false;
         DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.None;
+        LoadSettings();
         ResizeForDpi();
         var area = Screen.PrimaryScreen!.WorkingArea;
         Location = new Point(area.Right - Width - 12, area.Bottom - Height - 12);
@@ -80,7 +98,58 @@ sealed class MonitorWindow : Form
             SaveSetting("EdgeFold", edgeFold.Checked ? 1 : 0);
         };
         menu.Closed += (_, _) => UpdateEdgeFold();
-        LoadSettings();
+        var direction = new ToolStripMenuItem("排列方向");
+        var horizontalItem = new ToolStripMenuItem("横排");
+        var verticalItem = new ToolStripMenuItem("竖排");
+        direction.DropDownItems.AddRange([horizontalItem, verticalItem]);
+        direction.DropDownOpening += (_, _) =>
+        {
+            horizontalItem.Checked = !vertical;
+            verticalItem.Checked = vertical;
+        };
+        horizontalItem.Click += (_, _) => SetDirection(false);
+        verticalItem.Click += (_, _) => SetDirection(true);
+        menu.Items.Add(direction);
+
+        var lines = new ToolStripMenuItem("排数");
+        var one = new ToolStripMenuItem("一排");
+        var two = new ToolStripMenuItem("两排");
+        lines.DropDownItems.AddRange([one, two]);
+        lines.DropDownOpening += (_, _) =>
+        {
+            one.Checked = !twoLines;
+            two.Checked = twoLines;
+        };
+        one.Click += (_, _) => SetLineCount(false);
+        two.Click += (_, _) => SetLineCount(true);
+        menu.Items.Add(lines);
+
+        var display = new ToolStripMenuItem("显示项目");
+        foreach (var (metric, info) in metrics)
+        {
+            var item = new ToolStripMenuItem(info.Name) { CheckOnClick = true };
+            display.DropDownOpening += (_, _) => item.Checked = order.Contains(metric);
+            item.Click += (_, _) =>
+            {
+                if (item.Checked) order.Add(metric);
+                else order.Remove(metric);
+                ApplyLayout();
+                SaveSetting(LayoutValue, string.Join(",", order));
+            };
+            display.DropDownItems.Add(item);
+        }
+        display.DropDownItems.Add(new ToolStripSeparator());
+        display.DropDownItems.Add("恢复默认布局", null, (_, _) =>
+        {
+            order.Clear();
+            order.AddRange(metrics.Keys);
+            vertical = twoLines = false;
+            ApplyLayout();
+            SaveSetting(LayoutValue, string.Join(",", order));
+            SaveSetting("Vertical", 0);
+            SaveSetting("TwoLines", 0);
+        });
+        menu.Items.Add(display);
         menu.Items.Add(startup);
         menu.Items.Add("退出", null, (_, _) => Close());
         menu.Opening += (_, _) => UpdateStartup(false);
@@ -101,6 +170,23 @@ sealed class MonitorWindow : Form
                 _ => WindowLayer.Top
             };
             edgeFold.Checked = Registry.GetValue(SettingsKey, "EdgeFold", 0) is 1;
+            vertical = Registry.GetValue(SettingsKey, "Vertical", 0) is 1;
+            twoLines = Registry.GetValue(SettingsKey, "TwoLines", 0) is 1;
+            if (Registry.GetValue(SettingsKey, LayoutValue, null) is string saved)
+            {
+                // 空字符串表示全部隐藏，缺失或损坏的设置沿用默认布局。
+                var selected = new List<Metric>();
+                foreach (string name in saved.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (Enum.TryParse(name, out Metric metric) && metrics.ContainsKey(metric) && !selected.Contains(metric))
+                        selected.Add(metric);
+                }
+                if (saved.Length == 0 || selected.Count > 0)
+                {
+                    order.Clear();
+                    order.AddRange(selected);
+                }
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -164,6 +250,11 @@ sealed class MonitorWindow : Form
 
     void ToggleVisibility()
     {
+        if (order.Count == 0)
+        {
+            menu.Show(MousePosition);
+            return;
+        }
         if (Visible) Hide();
         else
         {
@@ -198,6 +289,7 @@ sealed class MonitorWindow : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        if (order.Count == 0) Hide();
         var token = stop.Token;
         _ = Task.Run(() => frameCounter.Run(token));
         fpsTimer.Tick += (_, _) =>
@@ -230,7 +322,78 @@ sealed class MonitorWindow : Form
         base.OnFormClosed(e);
     }
 
-    void ResizeForDpi() => ClientSize = new Size(LogicalToDeviceUnits(MonitorWidth), LogicalToDeviceUnits(39));
+    void SetDirection(bool value)
+    {
+        vertical = value;
+        ApplyLayout();
+        SaveSetting("Vertical", vertical ? 1 : 0);
+    }
+
+    void SetLineCount(bool value)
+    {
+        twoLines = value;
+        ApplyLayout();
+        SaveSetting("TwoLines", twoLines ? 1 : 0);
+    }
+
+    void ApplyLayout()
+    {
+        bool wasEmpty = blocks.Count == 0;
+        SetMemoryHover(false);
+        Region = null;
+        // 以右下角为锚点，切换方向或排数后将窗口限制在当前屏幕工作区内。
+        var area = Screen.FromControl(this).WorkingArea;
+        int right = Right, bottom = Bottom;
+        ResizeForDpi();
+        if (order.Count == 0) Hide();
+        else
+        {
+            Left = Math.Clamp(right - Width, area.Left, Math.Max(area.Left, area.Right - Width));
+            Top = Math.Clamp(bottom - Height, area.Top, Math.Max(area.Top, area.Bottom - Height));
+            if (wasEmpty) Show();
+            UpdateEdgeFold();
+            Invalidate();
+        }
+    }
+
+    void ResizeForDpi()
+    {
+        blocks.Clear();
+        if (order.Count == 0) return;
+        // 两排时按项目数均分，奇数时第一排多一项。竖排按列从上往下排列。
+        int lines = twoLines && order.Count > 1 ? 2 : 1;
+        int firstCount = (order.Count + lines - 1) / lines;
+        int[] widths = new int[lines];
+        for (int i = 0; i < order.Count; i++)
+        {
+            int line = i / firstCount;
+            int width = metrics[order[i]].Width;
+            widths[line] = vertical ? Math.Max(widths[line], width) : widths[line] + width;
+        }
+        layoutSize = vertical ? new Size(widths.Sum(), firstCount * BlockHeight)
+                              : new Size(widths.Max(), lines * BlockHeight);
+        int offset = 0;
+        for (int line = 0; line < lines; line++)
+        {
+            int start = line * firstCount;
+            int count = Math.Min(firstCount, order.Count - start);
+            int position = 0;
+            int extra = layoutSize.Width - widths[line];
+            for (int i = 0; i < count; i++)
+            {
+                var metric = order[start + i];
+                // 将较短一排的剩余空间均分，避免空白和逐项取整造成的缝隙。
+                int next = vertical ? (i + 1) * layoutSize.Height / count
+                    : position + metrics[metric].Width + (i + 1) * extra / count - i * extra / count;
+                blocks[metric] = vertical
+                    ? new Rectangle(offset, position, widths[line], next - position)
+                    : new Rectangle(position, line * BlockHeight, next - position, BlockHeight);
+                position = next;
+            }
+            offset += widths[line];
+        }
+        ClientSize = new Size(LogicalToDeviceUnits(layoutSize.Width), LogicalToDeviceUnits(layoutSize.Height));
+    }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
@@ -329,7 +492,10 @@ sealed class MonitorWindow : Form
         if (Cursor == cursor) return;
         Cursor = cursor;
         if (hovering)
-            memoryTip.Show("左键单击清理内存", this, LogicalToDeviceUnits(MemoryLeft), -LogicalToDeviceUnits(28), 5000);
+        {
+            var memory = blocks[Metric.Memory];
+            memoryTip.Show("左键单击清理内存", this, LogicalToDeviceUnits(memory.X), LogicalToDeviceUnits(memory.Y - 28), 5000);
+        }
         else
             memoryTip.Hide(this);
     }
@@ -352,8 +518,8 @@ sealed class MonitorWindow : Form
     bool InMemoryBlock(Point point)
     {
         // 点击位置按绘制时的逻辑宽度换算。
-        float x = point.X * (float)MonitorWidth / ClientSize.Width;
-        return ClientRectangle.Contains(point) && x >= MemoryLeft && x < MemoryLeft + MemoryWidth;
+        if (!blocks.TryGetValue(Metric.Memory, out var memory) || !ClientRectangle.Contains(point)) return false;
+        return memory.Contains(point.X * layoutSize.Width / ClientSize.Width, point.Y * layoutSize.Height / ClientSize.Height);
     }
 
     async void CleanMemory()
@@ -385,34 +551,52 @@ sealed class MonitorWindow : Form
             g.Clear(Color.FromArgb(0x26, 0x9f, 0xbe));
             return;
         }
-        g.ScaleTransform(Width / (float)MonitorWidth, Height / 39f);
+        if (blocks.Count == 0) return;
+        g.ScaleTransform(Width / (float)layoutSize.Width, Height / (float)layoutSize.Height);
         using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        void Block(int x, int width, int color, string title, string value)
+        void Block(Rectangle bounds, int color, string title, string value)
         {
             using var brush = new SolidBrush(Color.FromArgb(color | unchecked((int)0xff000000)));
-            g.FillRectangle(brush, x, 0, width, 39);
-            g.DrawString(title, font, Brushes.White, new RectangleF(x, 2, width, 18), format);
-            g.DrawString(value, font, Brushes.White, new RectangleF(x, 19, width, 18), format);
+            g.FillRectangle(brush, bounds);
+            int y = bounds.Y + (bounds.Height - BlockHeight) / 2;
+            g.DrawString(title, font, Brushes.White, new RectangleF(bounds.X, y + 2, bounds.Width, 18), format);
+            g.DrawString(value, font, Brushes.White, new RectangleF(bounds.X, y + 19, bounds.Width, 18), format);
         }
 
-        Block(0, 40, 0x269fbe, "CPU", reading.Cpu);
-        Block(40, 44, 0x207e99, "占用", reading.CpuLoad);
-        Block(MemoryLeft, MemoryWidth, 0x8bc34a, "内存", cleanupStatus ?? reading.Memory);
-        Block(124, 40, 0xff901a, "显卡", reading.Gpu);
-        Block(164, 44, 0xd66d0c, "占用", reading.GpuLoad);
-        Block(208, 60, 0x42b8e4, "硬盘", reading.Disk);
-        Block(268, 40, 0x317eaf, "FPS", fps);
-        using var yellow = new SolidBrush(Color.FromArgb(255, 202, 0));
-        g.TranslateTransform(308, 0);
-        g.FillRectangle(yellow, 0, 0, 75, 39);
-        foreach (int y in new[] { 11, 28 })
+        Metric? previous = null;
+        foreach (var metric in order)
         {
-            bool up = y == 11;
+            var bounds = blocks[metric];
+            if (vertical ? bounds.Y == 0 : bounds.X == 0) previous = null;
+            switch (metric)
+            {
+                case Metric.Cpu: Block(bounds, 0x269fbe, "CPU", reading.Cpu); break;
+                case Metric.CpuLoad: Block(bounds, 0x207e99, previous == Metric.Cpu ? "占用" : "CPU", reading.CpuLoad); break;
+                case Metric.Memory: Block(bounds, 0x8bc34a, "内存", cleanupStatus ?? reading.Memory); break;
+                case Metric.Gpu: Block(bounds, 0xff901a, "显卡", reading.Gpu); break;
+                case Metric.GpuLoad: Block(bounds, 0xd66d0c, previous == Metric.Gpu ? "占用" : "显卡", reading.GpuLoad); break;
+                case Metric.Disk: Block(bounds, 0x42b8e4, "硬盘", reading.Disk); break;
+                case Metric.Fps: Block(bounds, 0x317eaf, "FPS", fps); break;
+                case Metric.Network: DrawNetwork(g, bounds); break;
+            }
+            previous = metric;
+        }
+    }
+
+    void DrawNetwork(Graphics g, Rectangle bounds)
+    {
+        using var yellow = new SolidBrush(Color.FromArgb(255, 202, 0));
+        using var format = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        g.FillRectangle(yellow, bounds);
+        int x = bounds.X;
+        int top = bounds.Y + (bounds.Height - BlockHeight) / 2;
+        foreach (int y in new[] { top + 11, top + 28 })
+        {
+            bool up = y == top + 11;
             int direction = up ? 1 : -1;
-            g.FillPolygon(Brushes.White, [new Point(7, y - 5 * direction), new(2, y),
-                new(5, y), new(5, y + 5 * direction), new(9, y + 5 * direction), new(9, y), new(12, y)]);
-            format.Alignment = StringAlignment.Far;
-            g.DrawString(up ? reading.Upload : reading.Download, font, Brushes.White, new RectangleF(13, y - 9, 57, 18), format);
+            g.FillPolygon(Brushes.White, [new Point(x + 7, y - 5 * direction), new(x + 2, y),
+                new(x + 5, y), new(x + 5, y + 5 * direction), new(x + 9, y + 5 * direction), new(x + 9, y), new(x + 12, y)]);
+            g.DrawString(up ? reading.Upload : reading.Download, font, Brushes.White, new RectangleF(x + 13, y - 9, bounds.Width - 18, 18), format);
         }
     }
 }
