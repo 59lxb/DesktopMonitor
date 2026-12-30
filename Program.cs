@@ -29,6 +29,7 @@ sealed class MonitorWindow : Form
     readonly ToolStripMenuItem top = new("顶层");
     readonly ToolStripMenuItem normal = new("正常");
     readonly ToolStripMenuItem bottom = new("底层");
+    readonly ToolStripMenuItem edgeFold = new("贴边折叠");
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string StartupName = "DesktopMonitor";
     readonly string command = $"\"{Application.ExecutablePath}\"";
@@ -42,6 +43,7 @@ sealed class MonitorWindow : Form
     Reading reading = new();
     Point? dragOffset;
     bool dragging;
+    bool waitForEdgeLeave;
     string? cleanupStatus;
     const int MemoryLeft = 40;
     const int MemoryWidth = 40;
@@ -65,7 +67,15 @@ sealed class MonitorWindow : Form
         normal.Click += (_, _) => SetLayer(WindowLayer.Normal);
         bottom.Click += (_, _) => SetLayer(WindowLayer.Bottom);
         menu.Items.Add(layers);
-        LoadLayer();
+        menu.Items.Add(edgeFold);
+        edgeFold.Click += (_, _) =>
+        {
+            edgeFold.Checked = !edgeFold.Checked;
+            UpdateEdgeFold();
+            SaveSetting("EdgeFold", edgeFold.Checked ? 1 : 0);
+        };
+        menu.Closed += (_, _) => UpdateEdgeFold();
+        LoadSettings();
         menu.Items.Add(startup);
         menu.Items.Add("退出", null, (_, _) => Close());
         menu.Opening += (_, _) => UpdateStartup(false);
@@ -75,7 +85,7 @@ sealed class MonitorWindow : Form
         tray.DoubleClick += (_, _) => ToggleVisibility();
     }
 
-    void LoadLayer()
+    void LoadSettings()
     {
         try
         {
@@ -85,6 +95,7 @@ sealed class MonitorWindow : Form
                 nameof(WindowLayer.Bottom) => WindowLayer.Bottom,
                 _ => WindowLayer.Top
             };
+            edgeFold.Checked = Registry.GetValue(SettingsKey, "EdgeFold", 0) is 1;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -97,13 +108,18 @@ sealed class MonitorWindow : Form
     {
         layer = value;
         ApplyLayer();
+        SaveSetting(LayerValue, layer.ToString());
+    }
+
+    void SaveSetting(string name, object value)
+    {
         try
         {
-            Registry.SetValue(SettingsKey, LayerValue, layer.ToString());
+            Registry.SetValue(SettingsKey, name, value);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            MessageBox.Show($"无法保存窗口层级：{ex.Message}", "窗口层级");
+            MessageBox.Show($"无法保存设置：{ex.Message}", Text);
         }
     }
 
@@ -144,7 +160,11 @@ sealed class MonitorWindow : Form
     void ToggleVisibility()
     {
         if (Visible) Hide();
-        else Show();
+        else
+        {
+            Region = null;
+            Show();
+        }
     }
 
     void UpdateStartup(bool toggle)
@@ -201,6 +221,59 @@ sealed class MonitorWindow : Form
     {
         base.OnDpiChanged(e);
         ResizeForDpi();
+        UpdateEdgeFold();
+    }
+
+    void UpdateEdgeFold(bool dropped = false)
+    {
+        if (!edgeFold.Checked || !Visible || menu.Visible || dragOffset != null)
+        {
+            Region = null;
+            return;
+        }
+
+        // 拖动时以鼠标所在屏幕为准。保留有符号距离，越过工作区边缘时也能吸附。
+        var area = (dropped ? Screen.FromPoint(MousePosition) : Screen.FromControl(this)).WorkingArea;
+        int left = Left - area.Left, right = area.Right - Right;
+        int top = Top - area.Top, bottom = area.Bottom - Bottom;
+        int distance = Math.Min(Math.Min(left, right), Math.Min(top, bottom));
+        if (distance > LogicalToDeviceUnits(8))
+        {
+            Region = null;
+            return;
+        }
+
+        int x = Math.Clamp(Left, area.Left, Math.Max(area.Left, area.Right - Width));
+        int y = Math.Clamp(Top, area.Top, Math.Max(area.Top, area.Bottom - Height));
+        int strip = LogicalToDeviceUnits(5);
+        Rectangle edge;
+        if (distance == left || distance == right)
+        {
+            bool atLeft = distance == left;
+            Location = new Point(atLeft ? area.Left : area.Right - Width, y);
+            edge = new Rectangle(atLeft ? 0 : Width - strip, 0, strip, Height);
+        }
+        else
+        {
+            bool atTop = distance == top;
+            Location = new Point(x, atTop ? area.Top : area.Bottom - Height);
+            edge = new Rectangle(0, atTop ? 0 : Height - strip, Width, strip);
+        }
+
+        // 仅裁剪可见和可点击区域，保留完整窗口位置供悬停展开。
+        // 松手时即使鼠标压在窄边上也先收起，等鼠标移出后再次进入才展开。
+        var pointer = PointToClient(MousePosition);
+        waitForEdgeLeave = dropped && edge.Contains(pointer);
+        Region = !dropped && ClientRectangle.Contains(pointer) ? null : new Region(edge);
+        Invalidate();
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        base.OnMouseEnter(e);
+        if (Region == null || waitForEdgeLeave) return;
+        Region = null;
+        Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -229,6 +302,9 @@ sealed class MonitorWindow : Form
     {
         base.OnMouseLeave(e);
         SetMemoryHover(false);
+        waitForEdgeLeave = false;
+        if (Region != null) return;
+        UpdateEdgeFold();
     }
 
     void SetMemoryHover(bool hovering)
@@ -249,6 +325,11 @@ sealed class MonitorWindow : Form
         if (e.Button != MouseButtons.Left) return;
         bool clean = !dragging && dragOffset is Point start && InMemoryBlock(start) && InMemoryBlock(e.Location);
         dragOffset = null;
+        if (dragging)
+        {
+            UpdateEdgeFold(dropped: true);
+            return;
+        }
         if (clean && cleanupStatus == null) CleanMemory();
         else SetMemoryHover(InMemoryBlock(e.Location));
     }
@@ -284,6 +365,11 @@ sealed class MonitorWindow : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
+        if (Region != null)
+        {
+            g.Clear(Color.FromArgb(0x26, 0x9f, 0xbe));
+            return;
+        }
         g.ScaleTransform(Width / 250f, Height / 39f);
         using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         void Block(int x, int width, int color, string title, string value)
